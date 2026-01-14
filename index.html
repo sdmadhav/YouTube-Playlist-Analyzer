@@ -15,128 +15,182 @@
         th { background: #f2f2f2; }
         .loading { color: #666; }
         .error { color: red; }
+        #debug { font-size: 0.9em; color: #666; margin-top: 10px; }
     </style>
 </head>
 <body>
-    <h1>YouTube Playlist Analyzer</h1>
-    <input type="url" id="playlistUrl" placeholder="Paste YouTube playlist URL here" />
-    <button onclick="analyzePlaylist()">Analyze Playlist</button>
-    <div id="results"></div>
 
-    <script>
-        // Replace with your YouTube Data API v3 key
-        const API_KEY = 'AIzaSyDn06yssXWW8Y3_T2EuL1tA2rYlezGw6h4'; // Get from https://console.cloud.google.com/apis/library/youtube.googleapis.com
+<h1>YouTube Playlist Analyzer</h1>
 
-        function parsePlaylistId(url) {
-            const regex = /[?&]list=([^&]+)/;
-            const match = url.match(regex);
-            return match ? match[1] : null;
+<input type="url" id="playlistUrl"
+       placeholder="Paste public YouTube playlist URL (https://www.youtube.com/playlist?list=PL...)" />
+
+<button onclick="analyzePlaylist()">Analyze Playlist</button>
+
+<div id="debug"></div>
+<div id="results"></div>
+
+<script>
+const API_KEY = 'AIzaSyDn06yssXWW8Y3_T2EuL1tA2rYlezGw6h4';
+
+/* ------------------ Helpers ------------------ */
+
+function parsePlaylistId(url) {
+    const match = url.match(/[?&]list=([a-zA-Z0-9_-]+)/i);
+    return match ? match[1] : null;
+}
+
+function parseDuration(iso) {
+    if (!iso) return 0;
+    const m = iso.match(/PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/);
+    if (!m) return 0;
+    return (+m[1] || 0) * 3600 + (+m[2] || 0) * 60 + (+m[3] || 0);
+}
+
+function formatDuration(seconds) {
+    if (!isFinite(seconds) || seconds <= 0) return '0s';
+    const h = Math.floor(seconds / 3600);
+    const m = Math.floor((seconds % 3600) / 60);
+    const s = Math.floor(seconds % 60);
+    return h > 0 ? `${h}h ${m}m ${s}s` : `${m}m ${s}s`;
+}
+
+/* ------------------ API Calls ------------------ */
+
+async function fetchPlaylistItems(playlistId) {
+    let items = [];
+    let pageToken = '';
+
+    do {
+        const url =
+            `https://www.googleapis.com/youtube/v3/playlistItems` +
+            `?part=contentDetails` +
+            `&playlistId=${playlistId}` +
+            `&maxResults=50` +
+            `&key=${API_KEY}` +
+            (pageToken ? `&pageToken=${pageToken}` : '');
+
+        const res = await fetch(url);
+        const data = await res.json();
+
+        if (data.error) throw new Error(data.error.message);
+
+        items.push(...(data.items || []));
+        pageToken = data.nextPageToken;
+
+    } while (pageToken);
+
+    return items;
+}
+
+async function fetchVideoDetails(videoIds) {
+    const CHUNK_SIZE = 50;
+    const results = [];
+
+    for (let i = 0; i < videoIds.length; i += CHUNK_SIZE) {
+        const chunk = videoIds.slice(i, i + CHUNK_SIZE);
+        const url =
+            `https://www.googleapis.com/youtube/v3/videos` +
+            `?part=contentDetails,statistics` +
+            `&id=${chunk.join(',')}` +
+            `&key=${API_KEY}`;
+
+        const res = await fetch(url);
+        const data = await res.json();
+
+        if (data.error) throw new Error(data.error.message);
+
+        results.push(...(data.items || []));
+    }
+
+    return results;
+}
+
+/* ------------------ Main Logic ------------------ */
+
+async function analyzePlaylist() {
+    const playlistUrl = document.getElementById('playlistUrl').value.trim();
+    const resultsDiv = document.getElementById('results');
+    const debugDiv = document.getElementById('debug');
+
+    resultsDiv.innerHTML = '<p class="loading">Analyzing playlist…</p>';
+    debugDiv.innerHTML = '';
+
+    try {
+        if (!API_KEY || API_KEY === 'YOUR_API_KEY_HERE') {
+            throw new Error('You must set your YouTube API key.');
         }
 
-        function parseDuration(isoStr) {
-            const regex = /PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/;
-            const matches = isoStr.match(regex);
-            if (!matches) return 0;
-            const hours = parseInt(matches[1] || '0');
-            const minutes = parseInt(matches[2] || '0');
-            const seconds = parseInt(matches[3] || '0');
-            return hours * 3600 + minutes * 60 + seconds;
-        }
+        const playlistId = parsePlaylistId(playlistUrl);
+        if (!playlistId) throw new Error('Invalid playlist URL.');
 
-        function formatDuration(seconds) {
-            const hrs = Math.floor(seconds / 3600);
-            const mins = Math.floor((seconds % 3600) / 60);
-            const secs = seconds % 60;
-            if (hrs > 0) return `${hrs}h ${mins}m ${secs}s`;
-            if (mins > 0) return `${mins}m ${secs}s`;
-            return `${secs}s`;
-        }
+        debugDiv.innerHTML += `<strong>Playlist ID:</strong> ${playlistId}<br>`;
 
-        async function fetchPlaylistData(playlistId) {
-            let allItems = [];
-            let nextPageToken = '';
-            const maxResults = 50;
+        const playlistItems = await fetchPlaylistItems(playlistId);
+        debugDiv.innerHTML += `<strong>Playlist items:</strong> ${playlistItems.length}<br>`;
 
-            while (true) {
-                const response = await fetch(`https://www.googleapis.com/youtube/v3/playlistItems?part=contentDetails&playlistId=${playlistId}&maxResults=${maxResults}&key=${API_KEY}&pageToken=${nextPageToken}`);
-                const data = await response.json();
-                if (data.error) throw new Error(data.error.message);
-                allItems = allItems.concat(data.items);
-                nextPageToken = data.nextPageToken;
-                if (!nextPageToken) break;
+        const videoIds = playlistItems
+            .map(i => i.contentDetails?.videoId)
+            .filter(Boolean);
+
+        const videos = await fetchVideoDetails(videoIds);
+        debugDiv.innerHTML += `<strong>Video details found:</strong> ${videos.length}<br>`;
+
+        let totalSeconds = 0;
+        let minDuration = Infinity;
+        let maxDuration = 0;
+        let validDurations = 0;
+        let totalViews = 0;
+        let totalLikes = 0;
+
+        videos.forEach(video => {
+            const duration = parseDuration(video.contentDetails?.duration);
+
+            if (duration > 0) {
+                totalSeconds += duration;
+                validDurations++;
+                minDuration = Math.min(minDuration, duration);
+                maxDuration = Math.max(maxDuration, duration);
             }
-            return allItems;
-        }
 
-        async function fetchVideoDetails(videoIds) {
-            const idStr = videoIds.join(',');
-            const response = await fetch(`https://www.googleapis.com/youtube/v3/videos?part=contentDetails,statistics&id=${idStr}&key=${API_KEY}`);
-            const data = await response.json();
-            return data.items || [];
-        }
+            totalViews += parseInt(video.statistics?.viewCount || 0);
+            totalLikes += parseInt(video.statistics?.likeCount || 0);
+        });
 
-        async function analyzePlaylist() {
-            const url = document.getElementById('playlistUrl').value;
-            const resultsDiv = document.getElementById('results');
-            resultsDiv.innerHTML = '<p class="loading">Analyzing...</p>';
+        const avgDuration = validDurations ? totalSeconds / validDurations : 0;
+        const unavailable = videoIds.length - videos.length;
 
-            try {
-                const playlistId = parsePlaylistId(url);
-                if (!playlistId) throw new Error('Invalid playlist URL');
+        debugDiv.innerHTML += `<strong>Unavailable videos:</strong> ${unavailable}`;
 
-                const items = await fetchPlaylistData(playlistId);
-                if (items.length === 0) throw new Error('No videos found');
+        resultsDiv.innerHTML = `
+            <h2>Playlist Statistics</h2>
+            <table>
+                <tr><th>Metric</th><th>Value</th></tr>
+                <tr><td>Total Videos</td><td>${videoIds.length}</td></tr>
+                <tr><td>Videos with Duration</td><td>${validDurations}</td></tr>
+                <tr><td>Total Duration</td><td>${formatDuration(totalSeconds)}</td></tr>
+                <tr><td>Average Duration</td><td>${formatDuration(avgDuration)}</td></tr>
+                <tr><td>Shortest Video</td><td>${formatDuration(minDuration)}</td></tr>
+                <tr><td>Longest Video</td><td>${formatDuration(maxDuration)}</td></tr>
+                <tr><td>Total Views</td><td>${totalViews.toLocaleString()}</td></tr>
+                <tr><td>Total Likes</td><td>${totalLikes.toLocaleString()}</td></tr>
+            </table>
 
-                const videoIds = items.map(item => item.contentDetails.videoId);
-                const videos = await fetchVideoDetails(videoIds);
+            <h3>Watch Time by Speed</h3>
+            <ul>
+                <li>1×: ${formatDuration(totalSeconds)}</li>
+                <li>1.25×: ${formatDuration(totalSeconds / 1.25)}</li>
+                <li>1.5×: ${formatDuration(totalSeconds / 1.5)}</li>
+                <li>2×: ${formatDuration(totalSeconds / 2)}</li>
+            </ul>
+        `;
 
-                let totalSeconds = 0;
-                const durations = [];
-                let totalViews = 0;
-                let totalLikes = 0;
-                let minDuration = Infinity;
-                let maxDuration = 0;
+    } catch (err) {
+        console.error(err);
+        resultsDiv.innerHTML = `<p class="error">Error: ${err.message}</p>`;
+    }
+}
+</script>
 
-                videos.forEach(video => {
-                    const dur = parseDuration(video.contentDetails.duration);
-                    durations.push(dur);
-                    totalSeconds += dur;
-                    minDuration = Math.min(minDuration, dur);
-                    maxDuration = Math.max(maxDuration, dur);
-
-                    const stats = video.statistics || {};
-                    totalViews += parseInt(stats.viewCount || 0);
-                    totalLikes += parseInt(stats.likeCount || 0);
-                });
-
-                const avgDuration = totalSeconds / durations.length;
-                const numVideos = durations.length;
-
-                let html = `
-                    <h2>Playlist Statistics</h2>
-                    <table>
-                        <tr><th>Metric</th><th>Value</th></tr>
-                        <tr><td>Total Videos</td><td>${numVideos}</td></tr>
-                        <tr><td>Total Duration</td><td>${formatDuration(totalSeconds)}</td></tr>
-                        <tr><td>Average Duration</td><td>${formatDuration(avgDuration)}</td></tr>
-                        <tr><td>Shortest Video</td><td>${formatDuration(minDuration)}</td></tr>
-                        <tr><td>Longest Video</td><td>${formatDuration(maxDuration)}</td></tr>
-                        <tr><td>Total Views</td><td>${totalViews.toLocaleString()}</td></tr>
-                        <tr><td>Total Likes</td><td>${totalLikes.toLocaleString()}</td></tr>
-                    </table>
-                    <h3>Estimated Time at Speeds</h3>
-                    <ul>
-                        <li>1x: ${formatDuration(totalSeconds)}</li>
-                        <li>1.25x: ${formatDuration(totalSeconds / 1.25)}</li>
-                        <li>1.5x: ${formatDuration(totalSeconds / 1.5)}</li>
-                        <li>2x: ${formatDuration(totalSeconds / 2)}</li>
-                    </ul>
-                `;
-                resultsDiv.innerHTML = html;
-            } catch (error) {
-                resultsDiv.innerHTML = `<p class="error">Error: ${error.message}. Check API key and playlist URL.</p>`;
-            }
-        }
-    </script>
 </body>
 </html>
